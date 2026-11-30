@@ -51,11 +51,14 @@
     "side_torso_forward_delta_deg": 12.0,
     "side_torso_backward_delta_deg": -12.0,
     "side_neck_flexion_max_deg": 45.0,
-    "side_neck_flexion_delta_deg": 15.0
+    "side_neck_flexion_delta_deg": 15.0,
+    "side_head_drop_min": 0.6,
+    "side_head_drop_relative": 0.65
   },
   "side_alignment": {
     "max_torso_lean_deg": 15.0,
-    "max_neck_flexion_deg": 40.0
+    "max_neck_flexion_deg": 40.0,
+    "min_head_drop_ratio": 0.8
   },
   "guards": {
     "exact_pose_count": 1,

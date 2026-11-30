@@ -233,3 +233,61 @@ def test_face_match_requires_one_face_at_the_pose_nose():
     assert model._matched_face(image, [nose]) is None
     candidates[:] = [face(.8)]
     assert model._matched_face(image, [nose]) is None
+
+
+def oblique_close_landmarks(nose, ear_l, ear_r):
+    """Kamera HP serong ±45° dan terlalu dekat: pinggul terpotong di bawah frame (seperti laporan pengguna)."""
+    points = [SimpleNamespace(x=.5, y=.5, visibility=.9) for _ in range(33)]
+    for idx, (x, y) in ((0, nose), (7, ear_l), (8, ear_r), (11, (.50, .55)), (12, (.70, .60)),
+                        (23, (.52, 1.10)), (24, (.70, 1.12))):
+        points[idx].x, points[idx].y = x, y
+    points[7].visibility, points[8].visibility = .95, .6
+    return points
+
+
+OBLIQUE_UPRIGHT = dict(nose=(.40, .30), ear_l=(.50, .30), ear_r=(.56, .30))
+OBLIQUE_HUNCHED = dict(nose=(.40, .52), ear_l=(.47, .47), ear_r=(.53, .47))
+
+
+def detect_with(features):
+    model = PostureBackendV3.__new__(PostureBackendV3)
+    model.config = {}
+    model.extract = lambda *args, **kwargs: {
+        'status': 'features_ready', 'camera_mode': 'full_torso',
+        # Sudut 3D kamera HP sengaja "tegak" untuk membuktikan tidak lagi dipakai sebagai cadangan.
+        'v2_torso_lean_deg': 3, 'v2_shoulder_roll_deg': 2, **features,
+    }
+    return model.detect('unused')
+
+
+def test_hips_outside_frame_are_not_used_for_torso_angle():
+    features = PostureBackendV3._side_alignment_features(oblique_close_landmarks(**OBLIQUE_UPRIGHT), 640, 480)
+    assert not features['side_alignment_available']
+    assert features['side_head_drop_available']
+
+
+def test_oblique_close_camera_rejects_hunched_head():
+    features = PostureBackendV3._side_alignment_features(oblique_close_landmarks(**OBLIQUE_HUNCHED), 640, 480)
+    result = detect_with(features)
+    assert result['is_upright'] is False
+    assert result['side_head_forward'] is True
+
+
+def test_oblique_close_camera_accepts_upright_head():
+    features = PostureBackendV3._side_alignment_features(oblique_close_landmarks(**OBLIQUE_UPRIGHT), 640, 480)
+    result = detect_with(features)
+    assert result['is_upright'] is True
+    assert result['side_head_forward'] is False
+
+
+def test_side_without_any_head_or_torso_signal_is_not_ready():
+    result = detect_with({'side_alignment_available': False})
+    assert result['is_upright'] is False
+
+
+def test_head_drop_flags_slouch_during_session():
+    upright = PostureBackendV3._side_alignment_features(oblique_close_landmarks(**OBLIQUE_UPRIGHT), 640, 480)
+    hunched = PostureBackendV3._side_alignment_features(oblique_close_landmarks(**OBLIQUE_HUNCHED), 640, 480)
+    calibrated = {'baseline_side_head_drop': upright['side_head_drop_ratio']}
+    assert PostureBackendV3._side_view_label(upright, calibrated, {}) == (0, None)
+    assert PostureBackendV3._side_view_label(hunched, calibrated, {}) == (1, 'head_down')

@@ -192,22 +192,49 @@ class PostureBackendV3:
             s, h = normalized[shoulder], normalized[hip]
             confidence = min(float(s.visibility or 0), float(h.visibility or 0))
             dx, dy = (s.x - h.x) * width, (h.y - s.y) * height
-            if confidence >= 0.5 and dy > height * 0.08:
+            # Pinggul di luar frame (kamera HP terlalu dekat/rendah) hanya tebakan MediaPipe:
+            # sudut bahu–pinggul darinya selalu tampak tegak, jadi jangan dipakai.
+            hip_in_frame = 0.0 <= h.x <= 1.0 and 0.0 <= h.y <= 1.0
+            if confidence >= 0.5 and hip_in_frame and dy > height * 0.08:
                 sides.append((confidence, dx, dy))
-        if not sides:
-            return {"side_alignment_available": False}
-        # Blend similarly visible sides instead of switching at each confidence crossover.
-        weights = [confidence ** 4 for confidence, _, _ in sides]
-        total_weight = sum(weights)
-        dx = sum(weight * side[1] for weight, side in zip(weights, sides)) / total_weight
-        dy = sum(weight * side[2] for weight, side in zip(weights, sides)) / total_weight
         shoulder_span = abs(normalized[11].x - normalized[12].x) * width
         hip_span = abs(normalized[23].x - normalized[24].x) * width
-        profile = max(shoulder_span, hip_span) / dy < 0.55
+        profile = False
+        dx = dy = 0.0
+        if sides:
+            # Blend similarly visible sides instead of switching at each confidence crossover.
+            weights = [confidence ** 4 for confidence, _, _ in sides]
+            total_weight = sum(weights)
+            dx = sum(weight * side[1] for weight, side in zip(weights, sides)) / total_weight
+            dy = sum(weight * side[2] for weight, side in zip(weights, sides)) / total_weight
+            profile = max(shoulder_span, hip_span) / dy < 0.55
 
         # Arah hadap: hidung berada di depan bahu. +1 = menghadap ke kanan frame.
         mid_shoulder_x = (normalized[11].x + normalized[12].x) / 2.0
+        mid_shoulder_y = (normalized[11].y + normalized[12].y) / 2.0
         facing = 1.0 if normalized[0].x >= mid_shoulder_x else -1.0
+
+        # Kepala menyamping (kamera samping/serong ±45°) walau pinggul tidak terlihat:
+        # hidung jauh di luar titik tengah kedua telinga. Tampak depan → hidung di tengah telinga.
+        nose = normalized[0]
+        ears_visible = [normalized[i] for i in (7, 8) if float(normalized[i].visibility or 0) >= 0.5]
+        head_side = False
+        head_size = 0.0
+        if float(nose.visibility or 0) >= 0.5 and ears_visible:
+            ear_mid_x = sum(e.x for e in ears_visible) / len(ears_visible)
+            ear_span = abs(normalized[7].x - normalized[8].x) * width if len(ears_visible) == 2 else 0.0
+            nose_offset = abs(nose.x - ear_mid_x) * width
+            head_side = nose_offset >= 0.45 * max(ear_span, 1e-6)
+            near_ear = max(ears_visible, key=lambda e: float(e.visibility or 0))
+            head_size = float(np.hypot((nose.x - near_ear.x) * width, (nose.y - near_ear.y) * height))
+        side_view = profile or head_side
+
+        # Kepala turun (bungkuk ke laptop): tinggi hidung di atas garis bahu dibagi ukuran kepala
+        # (jarak telinga–hidung, tetap walau badan membungkuk). Tegak ≈ 1,2+, bungkuk berat < 0,6.
+        head_drop_ratio = None
+        shoulders_visible = min(float(normalized[11].visibility or 0), float(normalized[12].visibility or 0)) >= 0.5
+        if side_view and shoulders_visible and head_size > width * 0.01:
+            head_drop_ratio = float((mid_shoulder_y - nose.y) * height / head_size)
 
         # Leher maju (forward head): sudut garis bahu→telinga dari vertikal, positif = kepala di depan bahu.
         # Ini yang terlihat saat membungkuk ke laptop walau garis bahu–pinggul masih hampir tegak.
@@ -225,13 +252,18 @@ class PostureBackendV3:
             neck_up = sum(n[0] * n[2] for n in necks) / neck_weight
             neck_flexion = float(np.degrees(np.arctan2(neck_dx, neck_up)))
 
+        if not sides and head_drop_ratio is None and not (side_view and neck_flexion is not None):
+            return {"side_alignment_available": False}
         return {
             "side_alignment_available": bool(profile),
-            "side_torso_lean_deg": float(np.degrees(np.arctan2(abs(dx), dy))),
+            "side_torso_lean_deg": float(np.degrees(np.arctan2(abs(dx), dy))) if sides else None,
             # Bertanda: positif = bahu condong ke depan dari pinggul, negatif = bersandar.
-            "side_torso_forward_deg": float(np.degrees(np.arctan2(dx * facing, dy))),
-            "side_neck_available": bool(profile) and neck_flexion is not None,
+            "side_torso_forward_deg": float(np.degrees(np.arctan2(dx * facing, dy))) if sides else None,
+            # Leher diukur selama kepala tampak menyamping, termasuk saat pinggul terpotong frame.
+            "side_neck_available": bool(side_view) and neck_flexion is not None,
             "side_neck_flexion_deg": neck_flexion,
+            "side_head_drop_available": head_drop_ratio is not None,
+            "side_head_drop_ratio": head_drop_ratio,
         }
 
     @staticmethod
@@ -586,22 +618,33 @@ class PostureBackendV3:
             lean = result.get("v2_torso_lean_deg", 0.0)
             roll = result.get("v2_shoulder_roll_deg", 0.0)
             side_cfg = self.config.get("side_alignment", {})
+            neck_measured = result.get("side_neck_available", False)
+            drop_measured = result.get("side_head_drop_available", False)
             neck_forward = (
-                result.get("side_neck_available", False)
+                neck_measured
                 and result["side_neck_flexion_deg"] > side_cfg.get("max_neck_flexion_deg", 40.0)
+            ) or (
+                drop_measured
+                and result["side_head_drop_ratio"] < side_cfg.get("min_head_drop_ratio", 0.8)
             )
             if result.get("side_alignment_available", False):
                 limit = side_cfg.get("max_torso_lean_deg", 15.0)
                 is_upright = result["side_torso_lean_deg"] <= limit and not neck_forward
+            elif neck_measured or drop_measured:
+                # Pinggul tidak terlihat: nilai dari kepala & leher, bukan sudut 3D kamera HP yang longgar.
+                is_upright = not neck_forward
             else:
-                is_upright = (lean < 12.0) and (roll < 9.0)
+                is_upright = False
             # Cegah kalibrasi saat kepala sudah maju: baseline bungkuk membuat bungkuk berikutnya tak terdeteksi
             if is_upright:
                 feedback = "Posisi siap. Pertahankan duduk nyaman untuk kalibrasi."
             elif neck_forward:
                 feedback = "Tarik kepala ke belakang hingga telinga sejajar bahu, lalu coba lagi."
+            elif not (neck_measured or drop_measured or result.get("side_alignment_available", False)):
+                feedback = "Arahkan kamera dari samping hingga kepala, bahu, dan pinggul terlihat."
             else:
                 feedback = "Duduk lebih tegak dan pastikan kamera sejajar, lalu coba lagi."
+            result["side_head_forward"] = bool(neck_forward)
 
         result.update({
             "status": "ok",
@@ -662,11 +705,13 @@ class PostureBackendV3:
         forward_baseline = float(np.median([s["v2_torso_forward_ratio"] for s in samples]))
         necks = [s["side_neck_flexion_deg"] for s in samples if s.get("side_neck_available")]
         torsos = [s["side_torso_forward_deg"] for s in samples if s.get("side_alignment_available")]
+        drops = [s["side_head_drop_ratio"] for s in samples if s.get("side_head_drop_available")]
         return {
             "camera_mode": "full_torso",
             "forward_baseline": forward_baseline,
             "baseline_side_neck_flexion": float(np.median(necks)) if necks else None,
             "baseline_side_torso_forward": float(np.median(torsos)) if torsos else None,
+            "baseline_side_head_drop": float(np.median(drops)) if drops else None,
             "valid_samples": len(samples),
             "rejected_samples": rejected,
         }
@@ -692,6 +737,14 @@ class PostureBackendV3:
             base_neck = calibration.get("baseline_side_neck_flexion")
             if base_neck is not None and neck - float(base_neck) >= thresholds.get("side_neck_flexion_delta_deg", 15.0):
                 return 1, "head_forward"
+
+        if result.get("side_head_drop_available"):
+            drop = result["side_head_drop_ratio"]
+            if drop < thresholds.get("side_head_drop_min", 0.6):
+                return 1, "head_down"
+            base_drop = calibration.get("baseline_side_head_drop")
+            if base_drop is not None and base_drop > 0 and drop < float(base_drop) * thresholds.get("side_head_drop_relative", 0.65):
+                return 1, "head_down"
         return 0, None
 
     def predict(self, image_path: str | Path, calibration: dict[str, Any]) -> dict[str, Any]:

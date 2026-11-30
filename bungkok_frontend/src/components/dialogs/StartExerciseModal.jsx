@@ -672,15 +672,17 @@ export default function StartExerciseModal({ closeRequest }) {
             let ready = !!res.is_upright;
             if (activeMode === "full_torso" && res.side_alignment_available && Number.isFinite(res.side_torso_lean_deg)) {
               const limit = sideAlignmentUpright.current === null ? 15 : sideAlignmentUpright.current ? 18 : 12;
-              ready = res.side_torso_lean_deg <= limit;
-              sideAlignmentUpright.current = ready;
+              const torsoReady = res.side_torso_lean_deg <= limit;
+              sideAlignmentUpright.current = torsoReady;
+              // Torso tegak belum cukup: kepala maju/turun ke laptop juga harus ditolak (cek dari backend)
+              ready = torsoReady && !res.side_head_forward;
             } else {
               sideAlignmentUpright.current = null;
             }
             alignmentHistory.current.push({
               isUpright: ready,
               feedback: activeMode === "full_torso"
-                ? (ready ? "Posisi siap. Pertahankan duduk nyaman untuk kalibrasi." : "Duduk lebih tegak dan pastikan kamera sejajar, lalu coba lagi.")
+                ? (ready ? "Posisi siap. Pertahankan duduk nyaman untuk kalibrasi." : (res.alignment_feedback || "Duduk lebih tegak dan pastikan kamera sejajar, lalu coba lagi."))
                 : res.alignment_feedback,
             });
             if (alignmentHistory.current.length > 5) alignmentHistory.current.shift();
